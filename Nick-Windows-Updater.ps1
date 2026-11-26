@@ -17,8 +17,7 @@
  - Windows.old, restore points, Windows Installer cache, WinSxS reset base, and personal backups
    are not force-deleted. Built-in Disk Cleanup/DISM remove only eligible cleanup data.
  - Taskbar shape/blur, shortcut arrows and desktop icon positions are not changed with unsupported
-   Explorer patches or undocumented hooks. The borderless topmost window covers the primary display,
-   but it cannot prevent the Start menu or secure desktop from appearing.
+   Explorer patches or undocumented hooks. The borderless topmost window covers the primary display. It does not block keyboard/mouse input or suppress Windows secure UI.
 #>
 
 $ErrorActionPreference = 'Continue'
@@ -37,6 +36,8 @@ $global:NickProgressBar = $null
 $global:NickPhaseLabel = $null
 $global:NickFooterLabel = $null
 $global:NickHintLabel = $null
+$global:NickPercentLabel = $null
+$global:NickRingPanel = $null
 $global:NickElapsed = [Diagnostics.Stopwatch]::StartNew()
 $global:NickErrors = New-Object System.Collections.Generic.List[string]
 $global:NickWarnings = New-Object System.Collections.Generic.List[string]
@@ -58,11 +59,19 @@ function Update-NickUI {
         if ($global:NickStatusLabel -and $Status) { $global:NickStatusLabel.Text = $Status }
         if ($global:NickPhaseLabel -and $Phase) { $global:NickPhaseLabel.Text = $Phase }
         if ($global:NickProgressBar -and $Percent -ge 0) {
-            $global:NickProgressBar.Value = [Math]::Max(0,[Math]::Min(100,$Percent))
+            $safePercent = [Math]::Max(0,[Math]::Min(100,$Percent))
+            $global:NickProgressBar.Value = $safePercent
+            if ($global:NickPercentLabel) { $global:NickPercentLabel.Text = "$safePercent%" }
+            if ($global:NickRingPanel) {
+                $global:NickRingPanel.Tag = $safePercent
+                $global:NickRingPanel.Invalidate()
+            }
         }
         Update-NickFooter
         if ($global:NickAppForm) { [System.Windows.Forms.Application]::DoEvents() }
-    } catch {}
+    } catch {
+        Write-NickLog "UI refresh issue: $($_.Exception.Message)" 'WARN'
+    }
 }
 
 function Update-NickFooter {
@@ -362,83 +371,144 @@ function Play-NickIntroTone {
     }
 }
 
+function Set-NickUiLayout {
+    try {
+        if (-not $global:NickAppForm) { return }
+        $w = $global:NickAppForm.ClientSize.Width
+        $h = $global:NickAppForm.ClientSize.Height
+        $cx = [int]($w / 2)
+        $cy = [int]($h / 2)
+        if ($global:NickRingPanel) { $global:NickRingPanel.Location = [System.Drawing.Point]::new($cx - 48, [Math]::Max(105,$cy - 205)) }
+        if ($global:NickStatusLabel) { $global:NickStatusLabel.Location = [System.Drawing.Point]::new(40,$cy - 78); $global:NickStatusLabel.Width = [Math]::Max(400,$w - 80) }
+        if ($global:NickPhaseLabel) { $global:NickPhaseLabel.Location = [System.Drawing.Point]::new(40,$cy - 31); $global:NickPhaseLabel.Width = [Math]::Max(400,$w - 80) }
+        if ($global:NickProgressBar) {
+            $barWidth = [Math]::Max(360,[Math]::Min(820,$w - 180))
+            $global:NickProgressBar.Width = $barWidth
+            $global:NickProgressBar.Location = [System.Drawing.Point]::new($cx - [int]($barWidth / 2),$cy + 35)
+        }
+        if ($global:NickPercentLabel) {
+            $pctX = $cx + [int]($barWidth / 2) + 20
+            $global:NickPercentLabel.Location = [System.Drawing.Point]::new([Math]::Min($w - 55,$pctX),$cy + 25)
+        }
+        if ($global:NickFooterLabel) { $global:NickFooterLabel.Location = [System.Drawing.Point]::new(54,[Math]::Max(90,$h - 54)) }
+        if ($global:NickHintLabel) { $global:NickHintLabel.Location = [System.Drawing.Point]::new([Math]::Max(54,$w - 260),[Math]::Max(90,$h - 54)) }
+    } catch {
+        Write-NickLog "UI layout issue: $($_.Exception.Message)" 'WARN'
+    }
+}
+
 function Show-NickMaintenanceUI {
-    Add-Type -AssemblyName System.Windows.Forms
-    Add-Type -AssemblyName System.Drawing
+    Add-Type -AssemblyName System.Windows.Forms -ErrorAction Stop
+    Add-Type -AssemblyName System.Drawing -ErrorAction Stop
     [System.Windows.Forms.Application]::EnableVisualStyles()
-    $form = New-Object System.Windows.Forms.Form
+
+    $form = [System.Windows.Forms.Form]::new()
     $form.Text = 'Nick Windows Updater'
     $form.WindowState = [System.Windows.Forms.FormWindowState]::Normal
-    $form.Bounds = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds
     $form.FormBorderStyle = [System.Windows.Forms.FormBorderStyle]::None
     $form.TopMost = $true
     $form.ShowInTaskbar = $true
     $form.MinimizeBox = $false
     $form.MaximizeBox = $false
-    $form.BackColor = [System.Drawing.Color]::FromArgb(15,19,26)
+    $form.ControlBox = $false
+    $form.BackColor = [System.Drawing.Color]::FromArgb(12,17,26)
     $form.ForeColor = [System.Drawing.Color]::FromArgb(238,242,248)
     $form.KeyPreview = $true
-    $form.StartPosition = 'CenterScreen'
+    $form.StartPosition = [System.Windows.Forms.FormStartPosition]::Manual
     $form.AutoScaleMode = [System.Windows.Forms.AutoScaleMode]::Dpi
+    $form.Bounds = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds
 
-    $title = New-Object System.Windows.Forms.Label
+    # Header mark and product title.
+    $mark = [System.Windows.Forms.Panel]::new()
+    $mark.Size = [System.Drawing.Size]::new(42,42)
+    $mark.Location = [System.Drawing.Point]::new(52,42)
+    $mark.BackColor = [System.Drawing.Color]::FromArgb(35,105,190)
+    $mark.Add_Paint({
+        param($sender,$e)
+        $e.Graphics.SmoothingMode = [System.Drawing.Drawing2D.SmoothingMode]::AntiAlias
+        $font = [System.Drawing.Font]::new('Segoe UI',[single]18,[System.Drawing.FontStyle]::Bold)
+        $brush = [System.Drawing.SolidBrush]::new([System.Drawing.Color]::White)
+        try { $e.Graphics.DrawString('N',$font,$brush,9,5) } finally { $font.Dispose(); $brush.Dispose() }
+    })
+
+    $title = [System.Windows.Forms.Label]::new()
     $title.Text = 'Nick Windows Updater'
-    $title.Font = New-Object System.Drawing.Font('Segoe UI',27,[System.Drawing.FontStyle]::SemiBold)
+    $title.Font = [System.Drawing.Font]::new('Segoe UI',[single]22,[System.Drawing.FontStyle]::Bold)
     $title.ForeColor = [System.Drawing.Color]::White
     $title.AutoSize = $true
-    $title.Location = New-Object System.Drawing.Point(70,55)
+    $title.Location = [System.Drawing.Point]::new(108,43)
 
-    $subtitle = New-Object System.Windows.Forms.Label
-    $subtitle.Text = 'System maintenance and repair'
-    $subtitle.Font = New-Object System.Drawing.Font('Segoe UI',12)
-    $subtitle.ForeColor = [System.Drawing.Color]::FromArgb(151,164,181)
+    $subtitle = [System.Windows.Forms.Label]::new()
+    $subtitle.Text = 'SYSTEM MAINTENANCE'
+    $subtitle.Font = [System.Drawing.Font]::new('Segoe UI',[single]8,[System.Drawing.FontStyle]::Regular)
+    $subtitle.ForeColor = [System.Drawing.Color]::FromArgb(112,139,171)
     $subtitle.AutoSize = $true
-    $subtitle.Location = New-Object System.Drawing.Point(74,112)
+    $subtitle.Location = [System.Drawing.Point]::new(110,78)
 
-    $status = New-Object System.Windows.Forms.Label
+    # Center progress ring.
+    $ring = [System.Windows.Forms.Panel]::new()
+    $ring.Size = [System.Drawing.Size]::new(96,96)
+    $ring.BackColor = $form.BackColor
+    $ring.Tag = 0
+    $ring.Add_Paint({
+        param($sender,$e)
+        $graphics = $e.Graphics
+        $graphics.SmoothingMode = [System.Drawing.Drawing2D.SmoothingMode]::AntiAlias
+        $rect = [System.Drawing.Rectangle]::new(8,8,[Math]::Max(12,$sender.Width - 16),[Math]::Max(12,$sender.Height - 16))
+        $trackPen = [System.Drawing.Pen]::new([System.Drawing.Color]::FromArgb(47,62,82),6)
+        $progressPen = [System.Drawing.Pen]::new([System.Drawing.Color]::FromArgb(67,153,245),6)
+        try {
+            $graphics.DrawArc($trackPen,$rect,-90,360)
+            $value = 0
+            try { $value = [Math]::Max(0,[Math]::Min(100,[int]$sender.Tag)) } catch {}
+            if ($value -gt 0) { $graphics.DrawArc($progressPen,$rect,-90,[single](3.6 * $value)) }
+        } finally { $trackPen.Dispose(); $progressPen.Dispose() }
+    })
+
+    $status = [System.Windows.Forms.Label]::new()
     $status.Text = 'Preparing your PC...'
-    $status.Font = New-Object System.Drawing.Font('Segoe UI',16)
-    $status.ForeColor = [System.Drawing.Color]::FromArgb(235,240,247)
-    $status.AutoSize = $true
-    $status.Location = New-Object System.Drawing.Point(74,220)
+    $status.Font = [System.Drawing.Font]::new('Segoe UI',[single]20,[System.Drawing.FontStyle]::Regular)
+    $status.ForeColor = [System.Drawing.Color]::FromArgb(238,242,248)
+    $status.TextAlign = [System.Drawing.ContentAlignment]::MiddleCenter
+    $status.AutoSize = $false
+    $status.Height = 44
 
-    $phase = New-Object System.Windows.Forms.Label
-    $phase.Text = 'Initializing'
-    $phase.Font = New-Object System.Drawing.Font('Segoe UI',10)
+    $phase = [System.Windows.Forms.Label]::new()
+    $phase.Text = 'Initializing maintenance tasks'
+    $phase.Font = [System.Drawing.Font]::new('Segoe UI',[single]10,[System.Drawing.FontStyle]::Regular)
     $phase.ForeColor = [System.Drawing.Color]::FromArgb(132,151,174)
-    $phase.AutoSize = $true
-    $phase.Location = New-Object System.Drawing.Point(76,265)
+    $phase.TextAlign = [System.Drawing.ContentAlignment]::MiddleCenter
+    $phase.AutoSize = $false
+    $phase.Height = 30
 
-    $bar = New-Object System.Windows.Forms.ProgressBar
-    $bar.Minimum = 0; $bar.Maximum = 100; $bar.Value = 0
+    $bar = [System.Windows.Forms.ProgressBar]::new()
+    $bar.Minimum = 0
+    $bar.Maximum = 100
+    $bar.Value = 0
     $bar.Style = [System.Windows.Forms.ProgressBarStyle]::Continuous
-    $bar.Size = New-Object System.Drawing.Size -ArgumentList ([Math]::Max(420,[Math]::Min(900,$form.ClientSize.Width - 150))),8
-    $bar.Location = New-Object System.Drawing.Point(75,305)
+    $bar.Height = 8
 
-    $footer = New-Object System.Windows.Forms.Label
-    $footer.Text = 'Battery: checking     ·     Elapsed: 00:00     ·     ETA varies by system'
-    $footer.Font = New-Object System.Drawing.Font('Segoe UI',9)
+    $percent = [System.Windows.Forms.Label]::new()
+    $percent.Text = '0%'
+    $percent.Font = [System.Drawing.Font]::new('Segoe UI',[single]10,[System.Drawing.FontStyle]::Bold)
+    $percent.ForeColor = [System.Drawing.Color]::FromArgb(132,184,239)
+    $percent.AutoSize = $true
+
+    $footer = [System.Windows.Forms.Label]::new()
+    $footer.Text = 'Battery: checking     ·     Elapsed: 00:00     ·     ETA: calculating'
+    $footer.Font = [System.Drawing.Font]::new('Segoe UI',[single]9,[System.Drawing.FontStyle]::Regular)
     $footer.ForeColor = [System.Drawing.Color]::FromArgb(145,159,178)
     $footer.AutoSize = $true
-    $footer.Location = New-Object System.Drawing.Point(75,([Math]::Max(100,$form.ClientSize.Height - 65)))
-    $footer.Anchor = [System.Windows.Forms.AnchorStyles]::Left -bor [System.Windows.Forms.AnchorStyles]::Bottom
 
-    $hint = New-Object System.Windows.Forms.Label
-    $hint.Text = 'Press ESC to request a safe stop'
-    $hint.Font = New-Object System.Drawing.Font('Segoe UI',9)
+    $hint = [System.Windows.Forms.Label]::new()
+    $hint.Text = 'ESC  ·  Safe stop'
+    $hint.Font = [System.Drawing.Font]::new('Segoe UI',[single]9,[System.Drawing.FontStyle]::Regular)
     $hint.ForeColor = [System.Drawing.Color]::FromArgb(91,108,129)
     $hint.AutoSize = $true
-    $hint.Location = New-Object System.Drawing.Point(75,([Math]::Max(100,$form.ClientSize.Height - 42)))
-    $hint.Anchor = [System.Windows.Forms.AnchorStyles]::Left -bor [System.Windows.Forms.AnchorStyles]::Bottom
 
-    $form.Controls.AddRange(@($title,$subtitle,$status,$phase,$bar,$footer,$hint))
-    $form.Add_Resize({
-        try {
-            if ($global:NickProgressBar) { $global:NickProgressBar.Width = [Math]::Max(420,[Math]::Min(900,$form.ClientSize.Width - 150)) }
-            if ($global:NickFooterLabel) { $global:NickFooterLabel.Top = [Math]::Max(100,$form.ClientSize.Height - 65) }
-            if ($global:NickFooterLabel -and $global:NickHintLabel) { $global:NickHintLabel.Top = [Math]::Max(100,$form.ClientSize.Height - 42) }
-        } catch {}
-    })
+    $form.Controls.AddRange([System.Windows.Forms.Control[]]@($mark,$title,$subtitle,$ring,$status,$phase,$bar,$percent,$footer,$hint))
+
+    $form.Add_Resize({ Set-NickUiLayout })
     $form.Add_KeyDown({
         if ($_.KeyCode -eq [System.Windows.Forms.Keys]::Escape) {
             $global:NickCancelRequested = $true
@@ -446,17 +516,34 @@ function Show-NickMaintenanceUI {
         }
     })
     $form.Add_FormClosing({
-        if ($global:NickIsRunning) { $_.Cancel = $true; $global:NickCancelRequested = $true }
+        if ($global:NickIsRunning) {
+            $_.Cancel = $true
+            $global:NickCancelRequested = $true
+        }
     })
+
     $global:NickAppForm = $form
     $global:NickStatusLabel = $status
     $global:NickPhaseLabel = $phase
     $global:NickProgressBar = $bar
     $global:NickFooterLabel = $footer
     $global:NickHintLabel = $hint
+    $global:NickPercentLabel = $percent
+    $global:NickRingPanel = $ring
+
+    Set-NickUiLayout
+    $form.Add_Shown({
+        param($sender,$eventArgs)
+        try {
+            $sender.TopMost = $true
+            $sender.Bounds = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds
+            $sender.Activate()
+            Set-NickUiLayout
+            Write-NickLog 'Full-screen maintenance UI displayed successfully.'
+        } catch { Write-NickLog "UI shown-event issue: $($_.Exception.Message)" 'WARN' }
+    })
     $form.Show()
     $form.Activate()
-    $form.TopMost = $true
     [System.Windows.Forms.Application]::DoEvents()
 }
 
@@ -465,16 +552,17 @@ try {
     $os = Get-CimInstance Win32_OperatingSystem -ErrorAction Stop
     if ([int]$os.BuildNumber -lt 22000) {
         Write-Host 'Nick Windows Updater requires Windows 11 (build 22000 or later).' -ForegroundColor Red
-        exit 1
+        return
     }
-} catch { Write-Host 'Could not verify the Windows version.' -ForegroundColor Red; exit 1 }
+} catch { Write-Host 'Could not verify the Windows version.' -ForegroundColor Red; return }
 
 $principal = New-Object Security.Principal.WindowsPrincipal([Security.Principal.WindowsIdentity]::GetCurrent())
 if (-not $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
-    if (-not $PSCommandPath) { Write-Host 'Save this script as a .ps1 file, then run it again.' -ForegroundColor Yellow; exit 1 }
-    $argsLine = '-NoProfile -ExecutionPolicy Bypass -File "{0}"' -f $PSCommandPath
-    try { Start-Process -FilePath 'powershell.exe' -Verb RunAs -ArgumentList $argsLine; exit 0 }
-    catch { Write-Host "Administrator elevation was cancelled or failed: $($_.Exception.Message)" -ForegroundColor Red; exit 1 }
+    if (-not $PSCommandPath) { Write-Host 'Save this script as a .ps1 file, then run it again.' -ForegroundColor Yellow; return }
+    $argsLine = '-NoProfile -STA -ExecutionPolicy Bypass -NoExit -File "{0}"' -f $PSCommandPath
+    $windowsPowerShell = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
+    try { Start-Process -FilePath $windowsPowerShell -Verb RunAs -ArgumentList $argsLine; return }
+    catch { Write-Host "Administrator elevation was cancelled or failed: $($_.Exception.Message)" -ForegroundColor Red; return }
 }
 
 $logDir = Join-Path $env:ProgramData 'NickWindowsUpdater\Logs'
@@ -484,9 +572,16 @@ Write-NickLog 'Nick Windows Updater started on Windows 11.'
 Write-NickLog "User: $env:USERDOMAIN\$env:USERNAME"
 Write-NickLog 'Protected software: RustDesk, eDEX-UI, IDM. No System32 or patch-folder edits are performed.'
 Write-NickLog 'No blanket 130 GB deletion: app sizes, large processes and probable orphaned uninstall entries are audited; installed apps, shared runtimes, backups and user data are not guessed/deleted.' 'WARN'
-Write-NickLog 'The maintenance UI is borderless, maximized and topmost, but Windows Start/secure desktop/Task View can still appear. Windows does not expose a supported PowerShell method to lock the shell or suppress the Start key; user input is intentionally not blocked.' 'WARN'
+Write-NickLog 'The maintenance UI is borderless, full-screen and topmost. Windows Start/secure desktop/Task View can still appear; mouse and keyboard remain available, with ESC requesting a safe stop.' 'WARN'
 
-Show-NickMaintenanceUI
+try {
+    Show-NickMaintenanceUI
+} catch {
+    Write-NickLog "Could not create the maintenance screen: $($_.Exception.Message)" 'ERROR'
+    if ($_.ScriptStackTrace) { Write-NickLog ([string]$_.ScriptStackTrace) 'ERROR' }
+    Write-Host "Nick Windows Updater UI failed. Log: $global:NickLogPath" -ForegroundColor Red
+    throw
+}
 $global:NickIsRunning = $true
 Play-NickIntroTone
 
@@ -521,7 +616,7 @@ if ($global:NickCancelRequested) {
     Start-Sleep -Seconds 5
     try { $global:NickAppForm.Close() } catch {}
     Write-Host "Log: $global:NickLogPath"
-    exit 2
+    return
 }
 
 # Final summary and automatic, cancellable 60-second restart.
@@ -543,7 +638,7 @@ for ($remaining = 60; $remaining -gt 0; $remaining--) {
         Start-Sleep -Seconds 5
         try { $global:NickAppForm.Close() } catch {}
         Write-Host "Log: $global:NickLogPath"
-        exit 0
+        return
     }
     Update-NickUI -Status "Maintenance complete. Restarting in $remaining seconds..." -Phase 'Finish'
     Start-Sleep -Seconds 1
